@@ -62,9 +62,19 @@
 @property(nonatomic) NSUInteger frames;
 @property(nonatomic) BOOL started;
 @property(nonatomic) BOOL stopping;
+@property(nonatomic) CVPixelBufferPoolRef landscapePool;
+@property(nonatomic) size_t landscapePoolW;
+@property(nonatomic) size_t landscapePoolH;
+@property(nonatomic) CVPixelBufferPoolRef portraitPool;
+@property(nonatomic) size_t portraitPoolW;
+@property(nonatomic) size_t portraitPoolH;
 @end
 
 @implementation CfxMovieRecorder
+- (void)dealloc {
+  if (_landscapePool) CVPixelBufferPoolRelease(_landscapePool);
+  if (_portraitPool) CVPixelBufferPoolRelease(_portraitPool);
+}
 @end
 
 static const void *CFX_ASSOC_RECORDER_KEY = &CFX_ASSOC_RECORDER_KEY;
@@ -260,14 +270,32 @@ static void cfx_movie_prepare_pip_metrics(void) {
 // Guest frames are already upright. Camera's Dual Capture compositor draws
 // the PiP in a landscape buffer, so a portrait crop is turned into that
 // buffer, composited, then turned back for the saved movie.
-static CVPixelBufferPoolRef cfx_rotate_pool = NULL;
-static size_t cfx_rotate_pool_w = 0;
-static size_t cfx_rotate_pool_h = 0;
+// Each recorder keeps one pool per orientation, because a portrait tick
+// needs both a 1280x720 buffer and a 720x1280 buffer.
+static void cfx_recorder_release_rotate_pools(CfxMovieRecorder *r) {
+  if (r.landscapePool) {
+    CVPixelBufferPoolRelease(r.landscapePool);
+    r.landscapePool = NULL;
+  }
+  if (r.portraitPool) {
+    CVPixelBufferPoolRelease(r.portraitPool);
+    r.portraitPool = NULL;
+  }
+  r.landscapePoolW = 0;
+  r.landscapePoolH = 0;
+  r.portraitPoolW = 0;
+  r.portraitPoolH = 0;
+}
 
-static CVPixelBufferRef cfx_movie_rotate_buffer(size_t dw, size_t dh) CF_RETURNS_RETAINED {
-  if (!cfx_rotate_pool || cfx_rotate_pool_w != dw || cfx_rotate_pool_h != dh) {
-    if (cfx_rotate_pool) CVPixelBufferPoolRelease(cfx_rotate_pool);
-    cfx_rotate_pool = NULL;
+static CVPixelBufferRef cfx_movie_rotate_buffer(CfxMovieRecorder *r, size_t dw, size_t dh)
+    CF_RETURNS_RETAINED {
+  BOOL landscape = dw >= dh;
+  CVPixelBufferPoolRef pool = landscape ? r.landscapePool : r.portraitPool;
+  size_t poolW = landscape ? r.landscapePoolW : r.portraitPoolW;
+  size_t poolH = landscape ? r.landscapePoolH : r.portraitPoolH;
+  if (!pool || poolW != dw || poolH != dh) {
+    if (pool) CVPixelBufferPoolRelease(pool);
+    pool = NULL;
     NSDictionary *attrs = @{
       (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
       (NSString *)kCVPixelBufferPixelFormatTypeKey:
@@ -275,31 +303,37 @@ static CVPixelBufferRef cfx_movie_rotate_buffer(size_t dw, size_t dh) CF_RETURNS
       (NSString *)kCVPixelBufferWidthKey: @(dw),
       (NSString *)kCVPixelBufferHeightKey: @(dh),
     };
-    if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs,
-                                &cfx_rotate_pool) != kCVReturnSuccess) {
-      cfx_rotate_pool = NULL;
-      return NULL;
+    if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &pool) !=
+            kCVReturnSuccess) {
+      pool = NULL;
     }
-    cfx_rotate_pool_w = dw;
-    cfx_rotate_pool_h = dh;
+    if (landscape) {
+      r.landscapePool = pool;
+      r.landscapePoolW = pool ? dw : 0;
+      r.landscapePoolH = pool ? dh : 0;
+    } else {
+      r.portraitPool = pool;
+      r.portraitPoolW = pool ? dw : 0;
+      r.portraitPoolH = pool ? dh : 0;
+    }
+    if (!pool) return NULL;
   }
   CVPixelBufferRef dst = NULL;
-  if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, cfx_rotate_pool, &dst) !=
-          kCVReturnSuccess ||
+  if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) != kCVReturnSuccess ||
       !dst) {
     return NULL;
   }
   return dst;
 }
 
-static CVPixelBufferRef cfx_movie_rotate_420v(CVPixelBufferRef src, BOOL clockwise)
-    CF_RETURNS_RETAINED {
+static CVPixelBufferRef cfx_movie_rotate_420v(CfxMovieRecorder *r, CVPixelBufferRef src,
+                                              BOOL clockwise) CF_RETURNS_RETAINED {
   if (!src || CVPixelBufferGetPixelFormatType(src) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
     return NULL;
   }
   size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
   size_t dw = sh, dh = sw;
-  CVPixelBufferRef dst = cfx_movie_rotate_buffer(dw, dh);
+  CVPixelBufferRef dst = cfx_movie_rotate_buffer(r, dw, dh);
   if (!dst) return NULL;
   CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
   CVPixelBufferLockBaseAddress(dst, 0);
@@ -324,18 +358,19 @@ static CVPixelBufferRef cfx_movie_rotate_420v(CVPixelBufferRef src, BOOL clockwi
   return dst;
 }
 
-static CMSampleBufferRef cfx_movie_rotate_sample(CMSampleBufferRef src, BOOL clockwise)
-    CF_RETURNS_RETAINED {
+static CMSampleBufferRef cfx_movie_rotate_sample(CfxMovieRecorder *r, CMSampleBufferRef src,
+                                                 BOOL clockwise) CF_RETURNS_RETAINED {
   CVPixelBufferRef pb = src ? CMSampleBufferGetImageBuffer(src) : NULL;
   if (!pb) return NULL;
-  CVPixelBufferRef rotated = cfx_movie_rotate_420v(pb, clockwise);
+  CVPixelBufferRef rotated = cfx_movie_rotate_420v(r, pb, clockwise);
   if (!rotated) return NULL;
   CMSampleBufferRef out = cfx_movie_sample_with_buffer(src, rotated);
   CVPixelBufferRelease(rotated);
   return out;
 }
 
-static CMSampleBufferRef cfx_movie_landscape_for_compositor(CMSampleBufferRef src)
+static CMSampleBufferRef cfx_movie_landscape_for_compositor(CfxMovieRecorder *r,
+                                                           CMSampleBufferRef src)
     CF_RETURNS_RETAINED {
   CVPixelBufferRef pb = src ? CMSampleBufferGetImageBuffer(src) : NULL;
   if (!pb) return NULL;
@@ -343,7 +378,7 @@ static CMSampleBufferRef cfx_movie_landscape_for_compositor(CMSampleBufferRef sr
     CFRetain(src);
     return src;
   }
-  return cfx_movie_rotate_sample(src, NO);
+  return cfx_movie_rotate_sample(r, src, NO);
 }
 
 // Builds Dual Capture compositing data and asks Camera to draw the PiP.
@@ -507,14 +542,14 @@ static void cfx_recorder_tick(CfxMovieRecorder *r) {
     if (secondary) {
       CVPixelBufferRef primaryPb = CMSampleBufferGetImageBuffer(sb);
       BOOL turned = primaryPb && CVPixelBufferGetWidth(primaryPb) < CVPixelBufferGetHeight(primaryPb);
-      CMSampleBufferRef primaryLand = cfx_movie_landscape_for_compositor(sb);
-      CMSampleBufferRef secondaryLand = cfx_movie_landscape_for_compositor(secondary);
+      CMSampleBufferRef primaryLand = cfx_movie_landscape_for_compositor(r, sb);
+      CMSampleBufferRef secondaryLand = cfx_movie_landscape_for_compositor(r, secondary);
       CMSampleBufferRef composedLand = NULL;
       if (primaryLand && secondaryLand) {
         composedLand = cfx_movie_composite(r, primaryLand, secondaryLand);
       }
       if (composedLand) {
-        composed = turned ? cfx_movie_rotate_sample(composedLand, YES)
+        composed = turned ? cfx_movie_rotate_sample(r, composedLand, YES)
                           : (CMSampleBufferRef)CFRetain(composedLand);
         CFRelease(composedLand);
       }
@@ -731,6 +766,7 @@ static void cfx_recorder_finish(CfxMovieRecorder *r) {
   r.stopping = YES;
   dispatch_source_cancel(r.timer);
   cfx_recorder_stop_audio(r);
+  cfx_recorder_release_rotate_pools(r);
   if (!r.writer || r.frames == 0) {
     cfxlog(@"[movie] stopped before any frame was written");
     [r.writer cancelWriting];

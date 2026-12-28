@@ -372,8 +372,8 @@ static BOOL cfx_pip_metrics_init_types_ok(Method method) {
     const char *resolutionType = [signature getArgumentTypeAtIndex:7];
     if (!selfType || strcmp(selfType, "@") != 0) return NO;
     if (!cmdType || strcmp(cmdType, ":") != 0) return NO;
-    if (!timeType || timeType[0] != '{') return NO;
-    if (!frameType || (frameType[0] != '{' && strcmp(frameType, "{CGRect}") != 0)) return NO;
+    if (!timeType || strcmp(timeType, @encode(CMTime)) != 0) return NO;
+    if (!frameType || strcmp(frameType, @encode(CGRect)) != 0) return NO;
     if (!cornerType || strcmp(cornerType, "d") != 0) return NO;
     if (!borderType || strcmp(borderType, "d") != 0) return NO;
     if (!colorType || colorType[0] != '^') return NO;

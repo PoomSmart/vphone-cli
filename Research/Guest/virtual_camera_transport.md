@@ -605,8 +605,10 @@ arguments are objects or `CMSampleBuffer` pointers.
 Dual Capture recording uses Camera's client compositing delegate. A
 portrait frame is rotated into a landscape buffer with
 `vImageRotate90_Planar8` and `vImageRotate90_Planar16U`, composited, then
-rotated back only when the input was portrait. A landscape connection
-keeps its 1280x720 movie.
+rotated back only when the input was portrait. Each recorder keeps one
+rotation pool per orientation, so a portrait tick can reuse both the
+1280x720 and 720x1280 buffers. A landscape connection keeps its 1280x720
+movie.
 
 Private CameraUI names this path uses:
 `CAMPreviewViewController`, `CAMMultiCamPIPMetrics`,
