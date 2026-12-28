@@ -111,6 +111,7 @@ void     vphone_pg_set_ui_visible(vphone_pg_bridge_t *pg, bool visible);
 void     vphone_pg_present_existing_frame(vphone_pg_bridge_t *pg);
 CGImageRef vphone_pg_copy_cgimage(vphone_pg_bridge_t *pg);
 IOSurfaceRef vphone_pg_copy_iosurface(vphone_pg_bridge_t *pg);
+bool vphone_pg_render_iosurface(vphone_pg_bridge_t *pg, IOSurfaceRef dst);
 vphone_pg_bridge_t *vphone_pg_retain(vphone_pg_bridge_t *pg);
 void vphone_pg_release(vphone_pg_bridge_t *pg);
 typedef void (*vphone_pg_frame_cb_t)(uint64_t frame_count, uint32_t width, uint32_t height, void *ctx);
@@ -211,7 +212,10 @@ size_t            vphone_dt_serialize(const vphone_dt_node_t *root, uint8_t *out
 bool vphone_nvram_prepare_boot(vphone_dt_node_t *root, const char *path);
 
 /* ---------- Track 3B: O(1) Dirty-VA Incremental Shadow TTBR0 (vphone_hv_shadow.c) ---------- */
-#define VPHONE_SHADOW_ARENA_SZ  (256ULL * 1024 * 1024)
+/* Two 384 MiB banks (24,576 pages/bank), mapped lazily in 16 MiB chunks: a typical 350-400
+ * process guest stays inside Bank 0 (~224 MiB resident, zero bank switches), while a long
+ * session that overflows Bank 0 into Bank 1 can keep up to 768 MiB resident per VM. */
+#define VPHONE_SHADOW_ARENA_SZ  (768ULL * 1024 * 1024)
 #define VPHONE_SHADOW_PAGES     (VPHONE_SHADOW_ARENA_SZ / VPHONE_PAGE_SZ)
 #define VPHONE_DIRTY_RING_SZ    16U
 

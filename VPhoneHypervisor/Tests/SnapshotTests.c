@@ -1215,7 +1215,62 @@ static void test_snapshot_quiesced_ram_cb(void) {
     printf("[PASS] test_snapshot_quiesced_ram_cb\n");
 }
 
+static void test_vsock_restore_port_counter(void) {
+    char dir[] = "/tmp/vphone-snap-vsock-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/pci.bin", dir);
+    uint8_t *ram = calloc(1, 65536U);
+    assert(ram != NULL);
+    vphone_pci_bus_t *bus = vphone_pci_create(ram, VPHONE_DRAM_BASE, 65536U, NULL, NULL);
+    assert(bus != NULL && vphone_pci_attach_vsock(bus, 3ULL, NULL) == 0);
+    vphone_pci_dev_t *dev = &bus->slots[VPHONE_PCI_SLOT_VSOCK];
+    assert(vphone_pci_quiesce_workers(bus) == 0);
+    const uint32_t counters[] = {0U, 10U, 9999U, 10000U, 16385U};
+    for (size_t i = 0; i < sizeof(counters) / sizeof(counters[0]); ++i) {
+        dev->u.vsock.next_host_port = counters[i];
+        assert(vphone_pci_save_state(bus, path) == 0);
+        dev->u.vsock.next_host_port = 42U;
+        assert(vphone_pci_load_state(bus, path) == 0);
+        assert(dev->u.vsock.next_host_port == counters[i]);
+        assert(unlink(path) == 0);
+    }
+    vphone_pci_resume_workers(bus);
+    vphone_pci_destroy(bus);
+    free(ram);
+    assert(vphone_snap_remove_tree(dir) == 0);
+    printf("[PASS] test_vsock_restore_port_counter\n");
+}
+
+static void test_read_fresh_ram(void) {
+    const size_t page = 16384;
+    const size_t size = 9 * page + 21;
+    uint8_t *src = calloc(1, size), *dst = calloc(1, size + 1);
+    FILE *f = tmpfile();
+    assert(f && src && dst);
+    src[page - 1] = 1;
+    src[4 * page] = 2;
+    src[size - 1] = 3;
+    assert(fputc('x', f) != EOF);
+    assert(fwrite(src, 1, size, f) == size);
+    rewind(f);
+    assert(fgetc(f) == 'x');
+    assert(vphone_snap_read_fresh_ram(f, dst, 0));
+    assert(vphone_snap_read_fresh_ram(f, dst, size));
+    assert(memcmp(src, dst, size) == 0);
+    rewind(f);
+    assert(fgetc(f) == 'x');
+    memset(dst, 0, size);
+    assert(!vphone_snap_read_fresh_ram(f, dst, size + 1));
+    fclose(f);
+    free(src);
+    free(dst);
+    printf("[PASS] test_read_fresh_ram\n");
+}
+
 int main(void) {
+    test_read_fresh_ram();
+    test_vsock_restore_port_counter();
     test_write_clone_and_permissions();
     test_nbd_rejection();
     test_custom_device_restore_notification();

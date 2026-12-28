@@ -639,8 +639,12 @@ void vphone_hv_teardown_engine(bool print_stats) {
         vphone_pci_power_destroy(vphone_hv_g_power);
         vphone_hv_g_power = NULL;
     }
-    if (vphone_hv_g_pg) {
-        vphone_pg_destroy(vphone_hv_g_pg); vphone_hv_g_pg = NULL;
+    vphone_hv_pg_wrlock();
+    vphone_pg_bridge_t *pg_to_destroy = vphone_hv_g_pg;
+    vphone_hv_g_pg = NULL;
+    vphone_hv_pg_unlock();
+    if (pg_to_destroy) {
+        vphone_pg_destroy(pg_to_destroy);
     }
     if (vphone_hv_g_sep) {
         vphone_sep_get_stats(vphone_hv_g_sep,&sep_r,&sep_w,&sep_isv0,&sep_msgs,&sep_tz0,&sep_pc);
@@ -829,7 +833,14 @@ int vphone_hv_init_engine(vphone_hv_vmm_ctx_t *vctx, uint64_t *out_entry_pa, uin
         }
     }
 
-    if (hv_vm_create(NULL) != HV_SUCCESS) { vphone_hv_set_err(err_buf, err_cap, "hv_vm_create failed"); goto fail; }
+    hv_return_t vm_rc = hv_vm_create(NULL);
+    if (vm_rc != HV_SUCCESS) {
+        char detail[160];
+        snprintf(detail, sizeof(detail), "hv_vm_create failed: 0x%x%s", (unsigned)vm_rc,
+                 vm_rc == HV_NO_RESOURCES ? " (HV_NO_RESOURCES, check kern.hv.max_address_spaces)" : "");
+        vphone_hv_set_err(err_buf, err_cap, detail);
+        goto fail;
+    }
     g_hv_vm_created = true;
     if (__builtin_available(macOS 15.2, *)) {
         hv_vcpu_config_t vcfg = hv_vcpu_config_create();
@@ -1001,6 +1012,15 @@ int vphone_hv_init_engine(vphone_hv_vmm_ctx_t *vctx, uint64_t *out_entry_pa, uin
             }
         }
     }
+    /* Preflight already checked the SEP configuration. Command L restores the
+     * worker's private state and leaves its vCPU paused. Overlap this I/O with
+     * display setup, keeping event delivery and the completion check after AP
+     * restore. The common failure path stops and joins the worker. */
+    if (vphone_hv_g_snap_restoring && vphone_hv_g_sep && atomic_load(&vphone_hv_g_use_sep) &&
+        vphone_sep_begin_load_snapshot(vphone_hv_g_sep, vphone_hv_g_snapshot_load_dir) != 0) {
+        vphone_hv_set_err(err_buf, err_cap, "vphone_sep_begin_load_snapshot failed");
+        goto fail;
+    }
     if (vphone_hv_g_use_pg) {
         if (vphone_hv_g_snap_restoring) {
             char pgp[1024], iop[1024];
@@ -1083,7 +1103,7 @@ int vphone_hv_init_engine(vphone_hv_vmm_ctx_t *vctx, uint64_t *out_entry_pa, uin
         }
         if (vphone_hv_g_sep && atomic_load(&vphone_hv_g_use_sep) != 0) {
             atomic_store(&vphone_hv_g_use_sep, 1);
-            if (vphone_sep_load_snapshot(vphone_hv_g_sep, vphone_hv_g_snapshot_load_dir) != 0) {
+            if (vphone_sep_finish_load_snapshot(vphone_hv_g_sep) != 0) {
                 vphone_hv_set_err(err_buf, err_cap, "vphone_sep_load_snapshot failed");
                 goto fail;
             }
